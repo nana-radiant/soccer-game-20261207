@@ -1,55 +1,468 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Striker Cup — make.fun entry runner (Node 22+, standard library only, erasable TypeScript).
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+// Packages the offline 5-a-side soccer game (game/) and its screenshots (screenshots/) into
+// MAKEFUN_OUTPUT_DIR (defaulting to /output), runs a deterministic full-match simulation at the
+// requested --seed (default 1) using the game's pure simulation engine, writes the resulting
+// match summary to <out>/game/match-summary.json (never modifying the repository's game/ tree),
+// and builds <out>/dossier.json via the vendored make.fun library.
+//
+// Usage:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --seed 7
+//
+// Local play:
+//   node serve.ts   # serves game/ on http://localhost:8080
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
-import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
+import {
+  buildDossier,
+  DOSSIER_MAX_BYTES,
+  DOSSIER_MAX_IMAGES,
+  DossierError,
+  GAME_PATH_MAX_BYTES,
+  INDEX_HTML_MAX_BYTES,
+  type DossierCaps,
+} from './vendor/makefun-game.ts';
+import { AI, CLOCK, GOAL, PITCH, TEAM } from './game/src/config.js';
+import { createRandom } from './game/src/random.js';
+import { stageShot } from './game/src/shots.js';
+import {
+  createWorld,
+  EVENT_GOAL,
+  EVENT_KICK,
+  EVENT_SAVE,
+  TEAM_BLUE,
+} from './game/src/world.js';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const DEFAULT_SEED = 1;
+const FALLBACK_MAX_EXTRA_SECONDS = 60;
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-
-// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
-// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
-// files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
-// screenshots/ and dossier.json).
-const caps: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-};
-try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
-  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
-  console.error(refusalReport(out, 'game', caps, err));
-  process.exitCode = 1;
+interface CliOptions {
+  seed: number;
 }
+
+interface PlayerState {
+  team: number;
+  role: string;
+  num: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  stamina: number;
+  controlled: boolean;
+  homeX: number;
+  homeY: number;
+  facing: number;
+  kickCooldown: number;
+}
+
+interface BallState {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  z: number;
+  vz: number;
+  owner: number;
+  lastTouch: number;
+}
+
+interface WorldState {
+  time: number;
+  scoreBlue: number;
+  scoreRed: number;
+  phase: string;
+  phaseTimer: number;
+  ball: BallState;
+  players: PlayerState[];
+  celebration: number;
+  shake: number;
+  goalText: string;
+  scorerName: string;
+}
+
+interface StepInput {
+  mx: number;
+  my: number;
+  sprint: boolean;
+  shootHeld: boolean;
+  shootReleased: boolean;
+  shootPower: number;
+  targetX: number | null;
+  targetY: number | null;
+  passPressed: boolean;
+}
+
+interface MatchWorld {
+  state: WorldState;
+  reset(): void;
+  step(dt?: number, input?: StepInput): number;
+}
+
+interface GoalEvent {
+  timeSeconds: number;
+  team: 'blue' | 'red';
+  scorer: string;
+  scoreBlue: number;
+  scoreRed: number;
+}
+
+interface TeamMatchStats {
+  goals: number;
+  shots: number;
+  passes: number;
+  saves: number;
+}
+
+interface MatchSummary {
+  game: string;
+  seed: number;
+  matchDurationSeconds: number;
+  phase: string;
+  stepsSimulated: number;
+  result: 'blue_win' | 'red_win' | 'draw';
+  scoreBlue: number;
+  scoreRed: number;
+  totalGoals: number;
+  totalShots: number;
+  teams: {
+    blue: TeamMatchStats;
+    red: TeamMatchStats;
+  };
+  events: {
+    kicks: number;
+    saves: number;
+    goals: GoalEvent[];
+  };
+}
+
+class CliError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CliError';
+  }
+}
+
+/** Parse a strict base-10 safe integer for --seed; reject floats, hex, trailing text, or empty strings. */
+function parseSeedValue(raw: string): number {
+  if (!/^[+-]?\d+$/.test(raw)) {
+    throw new CliError(`main.ts: invalid --seed value ${JSON.stringify(raw)}: expected an integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new CliError(`main.ts: --seed value ${JSON.stringify(raw)} is outside the safe integer range`);
+  }
+  return value;
+}
+
+/** Parse CLI flags from process.argv.slice(2). Supports --seed <n> and --seed=<n>; defaults to seed 1. */
+function parseCliArgs(argv: readonly string[]): CliOptions {
+  let seed = DEFAULT_SEED;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--seed') {
+      const next = argv[i + 1];
+      if (next === undefined) {
+        throw new CliError('main.ts: --seed requires an integer argument');
+      }
+      seed = parseSeedValue(next);
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--seed=')) {
+      const raw = arg.slice('--seed='.length);
+      if (raw.length === 0) {
+        throw new CliError('main.ts: --seed= requires an integer argument');
+      }
+      seed = parseSeedValue(raw);
+    }
+  }
+  return { seed };
+}
+
+function wrapAngle(angle: number): number {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function roundTwo(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Matches world.js updateOutfieldAI()'s exact shooting predicate:
+ * an outfield AI player owning the ball takes a shot iff within AI.shootRange of the
+ * opponent's goal center and facing within AI.shootMaxAngle radians of it.
+ */
+function isOutfieldAiShot(player: PlayerState): boolean {
+  if (player.role === 'gk') return false;
+  const attackGoalX = player.team === TEAM_BLUE ? GOAL.rightX : GOAL.leftX;
+  const dx = attackGoalX - player.x;
+  const dy = GOAL.centerY - player.y;
+  const distToGoal = Math.hypot(dx, dy);
+  const angleErr = Math.abs(wrapAngle(player.facing - Math.atan2(dy, dx)));
+  return distToGoal <= AI.shootRange && angleErr <= AI.shootMaxAngle;
+}
+
+/**
+ * Classify a single EVENT_KICK produced during world.step():
+ * - Controlled Blue striker (index TEAM.blueStrikerIndex): shot iff input.shootReleased; else pass.
+ * - Goalkeeper (role === 'gk'): distribution pass or clearance, never a shot.
+ * - Outfield AI: shot iff within AI.shootRange and AI.shootMaxAngle; else pass.
+ */
+function classifyKick(
+  kickerIdx: number,
+  kicker: PlayerState,
+  input: StepInput | undefined,
+): 'shot' | 'pass' | 'gk_distribution' {
+  if (kickerIdx === TEAM.blueStrikerIndex) {
+    return input?.shootReleased ? 'shot' : 'pass';
+  }
+  if (kicker.role === 'gk') {
+    return 'gk_distribution';
+  }
+  return isOutfieldAiShot(kicker) ? 'shot' : 'pass';
+}
+
+/**
+ * Small original fallback driver used only if stageShot('end', world) stops before fulltime
+ * (for example on an unusually high-scoring seed whose celebration pauses exceed the staging step cap).
+ */
+function computeFallbackInput(state: WorldState): StepInput {
+  const input: StepInput = {
+    mx: 0,
+    my: 0,
+    sprint: false,
+    shootHeld: false,
+    shootReleased: false,
+    shootPower: 0,
+    targetX: null,
+    targetY: null,
+    passPressed: false,
+  };
+  if (state.phase !== 'play') return input;
+
+  const striker = state.players[TEAM.blueStrikerIndex]!;
+  const ball = state.ball;
+  if (ball.owner === TEAM.blueStrikerIndex) {
+    const dx = GOAL.rightX - striker.x;
+    const dy = GOAL.centerY - striker.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= AI.shootRange) {
+      input.shootReleased = true;
+      input.shootPower = 0.75;
+      input.targetX = GOAL.rightX;
+      input.targetY = GOAL.centerY;
+      return input;
+    }
+    if (dist > 1) {
+      input.mx = dx / dist;
+      input.my = dy / dist;
+      input.sprint = striker.stamina > 0.25;
+    }
+    return input;
+  }
+
+  const targetX = Math.max(PITCH.left + 20, Math.min(PITCH.right - 20, ball.x));
+  const targetY = Math.max(PITCH.top + 20, Math.min(PITCH.bottom - 20, ball.y));
+  const dx = targetX - striker.x;
+  const dy = targetY - striker.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > 4) {
+    input.mx = dx / dist;
+    input.my = dy / dist;
+    input.sprint = dist > 60 && striker.stamina > 0.3;
+  }
+  return input;
+}
+
+/**
+ * Run a deterministic full match for `seed` through the game's pure simulation (world.js + shots.js)
+ * and collect final score, per-team shots/goals/saves/passes, match duration, and goal timeline.
+ */
+function simulateMatch(seed: number): MatchSummary {
+  const world = createWorld(createRandom(seed)) as MatchWorld;
+  const stepDt = CLOCK.fixedDt || 1 / 60;
+
+  let stepsSimulated = 0;
+  let totalKicks = 0;
+  let totalSaves = 0;
+  const blueStats: TeamMatchStats = { goals: 0, shots: 0, passes: 0, saves: 0 };
+  const redStats: TeamMatchStats = { goals: 0, shots: 0, passes: 0, saves: 0 };
+  const goalEvents: GoalEvent[] = [];
+
+  const resetCounters = (): void => {
+    stepsSimulated = 0;
+    totalKicks = 0;
+    totalSaves = 0;
+    blueStats.goals = 0;
+    blueStats.shots = 0;
+    blueStats.passes = 0;
+    blueStats.saves = 0;
+    redStats.goals = 0;
+    redStats.shots = 0;
+    redStats.passes = 0;
+    redStats.saves = 0;
+    goalEvents.length = 0;
+  };
+
+  // Instrument world.step() so stageShot('end', instrumentedWorld) runs the exact same
+  // browser-game staging autopilot while we record every shot, pass, save, and goal event.
+  const instrumentedWorld: MatchWorld = {
+    state: world.state,
+    reset() {
+      resetCounters();
+      world.reset();
+    },
+    step(dt = stepDt, input?: StepInput) {
+      const prevOwner = world.state.ball.owner;
+      const prevKicker: PlayerState | null = prevOwner >= 0 ? { ...world.state.players[prevOwner]! } : null;
+      const prevScoreBlue = world.state.scoreBlue;
+      const prevScoreRed = world.state.scoreRed;
+
+      const events = world.step(dt, input);
+      stepsSimulated++;
+
+      if ((events & EVENT_KICK) !== 0 && prevKicker !== null) {
+        totalKicks++;
+        const kind = classifyKick(prevOwner, prevKicker, input);
+        const teamStats = prevKicker.team === TEAM_BLUE ? blueStats : redStats;
+        if (kind === 'shot') {
+          teamStats.shots++;
+        } else if (kind === 'pass') {
+          teamStats.passes++;
+        }
+      }
+
+      if ((events & EVENT_SAVE) !== 0) {
+        totalSaves++;
+        if (world.state.ball.lastTouch === 0) {
+          blueStats.saves++;
+        } else if (world.state.ball.lastTouch === 5) {
+          redStats.saves++;
+        }
+      }
+
+      if ((events & EVENT_GOAL) !== 0) {
+        const scoringTeam: 'blue' | 'red' = world.state.scoreBlue > prevScoreBlue ? 'blue' : 'red';
+        if (scoringTeam === 'blue') blueStats.goals++;
+        else if (world.state.scoreRed > prevScoreRed) redStats.goals++;
+        goalEvents.push({
+          timeSeconds: roundTwo(world.state.time),
+          team: scoringTeam,
+          scorer: world.state.scorerName,
+          scoreBlue: world.state.scoreBlue,
+          scoreRed: world.state.scoreRed,
+        });
+      }
+
+      return events;
+    },
+  };
+
+  stageShot('end', instrumentedWorld);
+
+  if (world.state.phase !== 'fulltime') {
+    const extraCap = Math.round(FALLBACK_MAX_EXTRA_SECONDS / stepDt);
+    for (let i = 0; i < extraCap && world.state.phase !== 'fulltime'; i++) {
+      instrumentedWorld.step(stepDt, computeFallbackInput(world.state));
+    }
+  }
+
+  const scoreBlue = world.state.scoreBlue;
+  const scoreRed = world.state.scoreRed;
+  const result: MatchSummary['result'] =
+    scoreBlue > scoreRed ? 'blue_win' : scoreRed > scoreBlue ? 'red_win' : 'draw';
+
+  return {
+    game: 'Striker Cup',
+    seed,
+    matchDurationSeconds: roundTwo(world.state.time),
+    phase: world.state.phase,
+    stepsSimulated,
+    result,
+    scoreBlue,
+    scoreRed,
+    totalGoals: scoreBlue + scoreRed,
+    totalShots: blueStats.shots + redStats.shots,
+    teams: {
+      blue: blueStats,
+      red: redStats,
+    },
+    events: {
+      kicks: totalKicks,
+      saves: totalSaves,
+      goals: goalEvents,
+    },
+  };
+}
+
+function run(): void {
+  let options: CliOptions;
+  try {
+    options = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    if (err instanceof CliError) {
+      console.error(err.message);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+
+  const summary = simulateMatch(options.seed);
+
+  const here = fileURLToPath(new URL('.', import.meta.url));
+  const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+  mkdirSync(out, { recursive: true });
+  cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+  mkdirSync(join(out, 'screenshots'), { recursive: true });
+  if (existsSync(join(here, 'screenshots'))) {
+    cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+  }
+
+  // Write the deterministic match summary into the output copy only (never into the repo's game/)
+  // before buildDossier runs, so buildDossier incorporates it as a .json source file and the
+  // scorer's byte-for-byte rebuild from the output tree matches identically.
+  writeFileSync(
+    join(out, 'game', 'match-summary.json'),
+    `${JSON.stringify(summary, null, 2)}\n`,
+    'utf8',
+  );
+
+  // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
+  // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
+  // files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
+  // screenshots/ and dossier.json).
+  const caps: DossierCaps = {
+    text_max_bytes: 163840,
+    screenshots: { max: 4, max_bytes: 262144 },
+    game_max_files: 993,
+    game_max_bytes: 50331648,
+    game_path_max_bytes: 1000,
+  };
+  try {
+    writeFileSync(
+      join(out, 'dossier.json'),
+      buildDossier(out, caps),
+    );
+  } catch (err) {
+    if (!(err instanceof DossierError)) throw err;
+    // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
+    // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
+    console.error(refusalReport(out, 'game', caps, err));
+    process.exitCode = 1;
+  }
+}
+
+run();
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
 
